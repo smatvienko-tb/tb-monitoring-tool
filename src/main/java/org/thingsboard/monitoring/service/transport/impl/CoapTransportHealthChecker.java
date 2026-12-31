@@ -62,12 +62,12 @@ public class CoapTransportHealthChecker extends TransportHealthChecker<CoapTrans
             String uri = target.getBaseUrl() + "/api/v1/" + accessToken + "/telemetry";
             coapClient = new CoapClient(uri);
             coapClient.setTimeout((long) config.getRequestTimeoutMs());
-            log.debug("Initialized CoAP client for URI {}", uri);
+            log.debug("Initialized CoAP client for {}", target.getBaseUrl());
         }
     }
 
     @Override
-    protected void initRpc() {
+    protected void initRpc() throws Exception {
         if (rpcObserveRelation == null) {
             String accessToken = target.getDevice().getCredentials().getCredentialsId();
             String rpcUri = target.getBaseUrl() + "/api/v1/" + accessToken + "/rpc";
@@ -75,7 +75,9 @@ public class CoapTransportHealthChecker extends TransportHealthChecker<CoapTrans
                 rpcCoapClient = new CoapClient(rpcUri);
                 rpcCoapClient.setTimeout((long) config.getRequestTimeoutMs());
             }
-            rpcObserveRelation = rpcCoapClient.observe(new CoapHandler() {
+            // Wait for the server to acknowledge the observation: the RPC is sent right after, and one that arrives
+            // before the observation is registered is not delivered (it is not persisted) and ends in a timeout.
+            CoapObserveRelation relation = rpcCoapClient.observeAndWait(new CoapHandler() {
                 @Override
                 public void onLoad(CoapResponse response) {
                     handleRpcNotification(response);
@@ -83,13 +85,18 @@ public class CoapTransportHealthChecker extends TransportHealthChecker<CoapTrans
 
                 @Override
                 public void onError() {
-                    // Sustained observe failure surfaces indirectly: doRpcCheck()'s
+                    // A later observe failure surfaces indirectly: doRpcCheck()'s
                     // server-side RPC send will time out without an echo from this
                     // device, which is the actual signal we want to report.
                     log.debug("CoAP RPC observe failed");
                 }
             });
-            log.debug("Started CoAP RPC observe on {}", rpcUri);
+            if (relation.isCanceled()) {
+                relation.reactiveCancel();
+                throw new IOException("CoAP RPC observe was not acknowledged within " + config.getRequestTimeoutMs() + " ms");
+            }
+            rpcObserveRelation = relation;
+            log.debug("Started CoAP RPC observe on {}", target.getBaseUrl());
         }
     }
 
@@ -106,6 +113,7 @@ public class CoapTransportHealthChecker extends TransportHealthChecker<CoapTrans
                 log.debug("CoAP RPC notification missing or non-numeric id: {}", body);
                 return;
             }
+            log.debug("CoAP RPC notification received, id={}", idNode.asLong());
             JsonNode params = rpc.get("params");
             String accessToken = target.getDevice().getCredentials().getCredentialsId();
             String responseUri = target.getBaseUrl() + "/api/v1/" + accessToken + "/rpc/" + idNode.asLong();
@@ -116,41 +124,66 @@ public class CoapTransportHealthChecker extends TransportHealthChecker<CoapTrans
         }
     }
 
-    // Allocates a fresh CoapClient per echo because the observe relation owns
-    // rpcCoapClient and reusing it via setURI(...) would race with incoming
-    // observe notifications on the same client. The cost is one short-lived
-    // client per RPC (rare event). Construction is inside the try block so a
-    // future ctor change that opens a socket can't leak it on init failure —
-    // the null-guarded shutdown() in finally still runs.
+    // Called from the observe callback on Californium's endpoint thread, which also has to send the request,
+    // so the post must be async: a blocking one only goes out after its own timeout, once the RPC has expired.
     @VisibleForTesting
     void postRpcResponse(String uri, String payload) {
-        CoapClient client = null;
-        try {
-            client = new CoapClient(uri);
-            client.setTimeout((long) config.getRequestTimeoutMs());
-            client.post(payload, MediaTypeRegistry.APPLICATION_JSON);
-        } catch (Exception e) {
-            log.debug("CoAP RPC response post failed for {}: {}", uri, e.getMessage());
-        } finally {
-            if (client != null) {
+        CoapClient client = new CoapClient(uri);
+        String rpcId = uri.substring(uri.lastIndexOf('/') + 1);
+        client.post(new CoapHandler() {
+            @Override
+            public void onLoad(CoapResponse response) {
+                log.debug("CoAP RPC echo id={} answered {}", rpcId, response.getCode());
                 client.shutdown();
             }
-        }
+
+            @Override
+            public void onError() {
+                log.debug("CoAP RPC echo post failed, id={}", rpcId);
+                client.shutdown();
+            }
+        }, payload, MediaTypeRegistry.APPLICATION_JSON);
     }
 
     @Override
     protected void sendTestPayload(String payload) throws Exception {
-        CoapResponse response = coapClient.post(payload, MediaTypeRegistry.APPLICATION_JSON);
-        CoAP.ResponseCode code = response.getCode();
-        if (code.codeClass != CoAP.CodeClass.SUCCESS_RESPONSE.value) {
-            throw new IOException("COAP client didn't receive success response from transport");
+        try {
+            CoapResponse response = coapClient.post(payload, MediaTypeRegistry.APPLICATION_JSON);
+            if (response == null) {
+                throw new IOException("No response from the CoAP transport within the request timeout");
+            }
+            if (response.getCode().codeClass != CoAP.CodeClass.SUCCESS_RESPONSE.value) {
+                throw new IOException("COAP client didn't receive success response from transport");
+            }
+        } catch (Exception e) {
+            dropRpcObserve();
+            throw e;
+        }
+    }
+
+    // A transport restart loses the server side of the observation and Californium only re-registers it much later,
+    // so drop it on any failure, and on every check with rpc_reobserve_each_check, for servers that lose it after
+    // one RPC. Reactive, so nothing is sent to a possibly dead server; the transport keeps one RPC observation per
+    // device, so the fresh one replaces this one.
+    private void dropRpcObserve() {
+        if (rpcObserveRelation != null) {
+            rpcObserveRelation.reactiveCancel();
+            rpcObserveRelation = null;
         }
     }
 
     @VisibleForTesting
     @Override
     protected void doRpcCheck() throws Exception {
-        super.doRpcCheck();
+        boolean ok = false;
+        try {
+            super.doRpcCheck();
+            ok = true;
+        } finally {
+            if (!ok || config.isRpcReobserveEachCheck()) {
+                dropRpcObserve();
+            }
+        }
     }
 
     @Override

@@ -90,6 +90,8 @@ monitoring:
       enabled: '${COAP_TRANSPORT_MONITORING_ENABLED:true}'
       # CoAP request timeout in milliseconds
       request_timeout_ms: '${COAP_REQUEST_TIMEOUT_MS:4000}'
+      # Observe RPC afresh on every check instead of keeping the subscription between checks
+      rpc_reobserve_each_check: '${COAP_RPC_REOBSERVE_EACH_CHECK:false}'
       targets:
           # CoAP transport base url, coap://DOMAIN by default
         - base_url: '${COAP_TRANSPORT_BASE_URL:coap://${monitoring.domain}}'
@@ -144,8 +146,8 @@ monitoring:
           check_domain_ips: '${LWM2M_TRANSPORT_CHECK_DOMAIN_IPS:false}'
           # Prefix for the target device name
           name_prefix: '${LWM2M_TRANSPORT_TARGET_NAME_PREFIX:}'
-          # Optional companion RPC check. Issues a server-initiated LwM2M Read on /3/0/0
-          # via /api/rpc/twoway/{deviceId} with method=Read; asserts the response is
+          # Optional companion RPC check. Issues a server-initiated LwM2M Read of /3_1.1/0/16
+          # via /api/rpc/twoway/{deviceId} with method=Read; asserts the response value is
           # non-blank. The "value matches uuid" pattern used by other transports does not
           # apply here because the Read is read-only — see design doc §4.6.
           rpc:

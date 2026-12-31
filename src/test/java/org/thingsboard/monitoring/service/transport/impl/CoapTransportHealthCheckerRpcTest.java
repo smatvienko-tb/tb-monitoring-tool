@@ -36,13 +36,20 @@ import org.thingsboard.monitoring.service.MonitoringReporter;
 import org.thingsboard.server.common.data.id.DeviceId;
 import org.thingsboard.server.common.data.security.DeviceCredentials;
 
+import java.io.IOException;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
 import java.net.SocketTimeoutException;
+import java.time.Duration;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -59,7 +66,7 @@ class CoapTransportHealthCheckerRpcTest {
     private TestableCoapChecker checker;
 
     @BeforeEach
-    void setUp() {
+    void setUp() throws Exception {
         config = new CoapTransportMonitoringConfig();
         ReflectionTestUtils.invokeSetterMethod(config, "setRequestTimeoutMs", 4000, int.class);
 
@@ -76,7 +83,7 @@ class CoapTransportHealthCheckerRpcTest {
         tbClient = mock(TbClient.class);
         mockRpcCoapClient = mock(CoapClient.class);
         mockObserveRelation = mock(CoapObserveRelation.class);
-        lenient().when(mockRpcCoapClient.observe(any(CoapHandler.class))).thenReturn(mockObserveRelation);
+        lenient().when(mockRpcCoapClient.observeAndWait(any(CoapHandler.class))).thenReturn(mockObserveRelation);
 
         checker = new TestableCoapChecker(config, target);
         // pre-set both clients so initClient() does not call new CoapClient(...)
@@ -150,7 +157,27 @@ class CoapTransportHealthCheckerRpcTest {
         checker.initClient();
         checker.initRpc();
 
-        verify(mockRpcCoapClient).observe(any(CoapHandler.class));
+        verify(mockRpcCoapClient).observeAndWait(any(CoapHandler.class));
+        assertThat(checker.rpcObserveRelation).isSameAs(mockObserveRelation);
+    }
+
+    @Test
+    void initRpcFailsWhenTheServerDoesNotAcknowledgeTheObserve() throws Exception {
+        enableRpc();
+        when(mockObserveRelation.isCanceled()).thenReturn(true);
+
+        checker.initClient();
+
+        assertThatThrownBy(() -> checker.initRpc())
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("not acknowledged");
+        verify(mockObserveRelation).reactiveCancel();
+        assertThat(checker.rpcObserveRelation).isNull();
+
+        when(mockObserveRelation.isCanceled()).thenReturn(false);
+        checker.initRpc();
+
+        verify(mockRpcCoapClient, org.mockito.Mockito.times(2)).observeAndWait(any(CoapHandler.class));
         assertThat(checker.rpcObserveRelation).isSameAs(mockObserveRelation);
     }
 
@@ -160,7 +187,7 @@ class CoapTransportHealthCheckerRpcTest {
 
         checker.initClient();
 
-        verify(mockRpcCoapClient, never()).observe(any(CoapHandler.class));
+        verify(mockRpcCoapClient, never()).observeAndWait(any(CoapHandler.class));
     }
 
     @Test
@@ -172,7 +199,7 @@ class CoapTransportHealthCheckerRpcTest {
         checker.initClient();
         checker.initRpc();
 
-        verify(mockRpcCoapClient, org.mockito.Mockito.times(1)).observe(any(CoapHandler.class));
+        verify(mockRpcCoapClient, org.mockito.Mockito.times(1)).observeAndWait(any(CoapHandler.class));
     }
 
     @Test
@@ -223,6 +250,75 @@ class CoapTransportHealthCheckerRpcTest {
         checker.handleRpcNotification(response);
 
         assertThat(checker.capturedResponseUri).isNull();
+    }
+
+    @Test
+    void postRpcResponseDoesNotBlockWaitingForTheServer() throws Exception {
+        CoapTransportHealthChecker realChecker = new CoapTransportHealthChecker(config, target);
+        try (DatagramSocket silentServer = new DatagramSocket(0, InetAddress.getLoopbackAddress())) {
+            silentServer.setSoTimeout(2000);
+            long start = System.nanoTime();
+
+            realChecker.postRpcResponse("coap://127.0.0.1:" + silentServer.getLocalPort() + "/api/v1/token/rpc/1", "{}");
+
+            assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofMillis(2000));
+            silentServer.receive(new DatagramPacket(new byte[512], 512));
+        }
+    }
+
+    @Test
+    void failedRpcCheckDropsObserveRelationSoTheNextCycleObservesAfresh() {
+        enableRpc();
+        checker.rpcObserveRelation = mockObserveRelation;
+        when(tbClient.handleTwoWayDeviceRPCRequest(any(DeviceId.class), any(JsonNode.class)))
+                .thenThrow(new RuntimeException("504 Gateway Timeout"));
+
+        assertThatThrownBy(() -> checker.doRpcCheck()).isInstanceOf(ServiceFailureException.class);
+
+        verify(mockObserveRelation).reactiveCancel();
+        assertThat(checker.rpcObserveRelation).isNull();
+    }
+
+    @Test
+    void successfulRpcCheckKeepsObserveRelation() throws Exception {
+        enableRpc();
+        checker.rpcObserveRelation = mockObserveRelation;
+        when(tbClient.handleTwoWayDeviceRPCRequest(any(DeviceId.class), any(JsonNode.class)))
+                .thenAnswer(inv -> ((JsonNode) inv.getArgument(1)).get("params"));
+
+        checker.doRpcCheck();
+
+        verify(mockObserveRelation, never()).reactiveCancel();
+        assertThat(checker.rpcObserveRelation).isSameAs(mockObserveRelation);
+    }
+
+    @Test
+    void successfulRpcCheckDropsObserveRelationWhenReobservingEachCheck() throws Exception {
+        enableRpc();
+        config.setRpcReobserveEachCheck(true);
+        checker.rpcObserveRelation = mockObserveRelation;
+        when(tbClient.handleTwoWayDeviceRPCRequest(any(DeviceId.class), any(JsonNode.class)))
+                .thenAnswer(inv -> ((JsonNode) inv.getArgument(1)).get("params"));
+
+        checker.doRpcCheck();
+
+        verify(mockObserveRelation).reactiveCancel();
+        assertThat(checker.rpcObserveRelation).isNull();
+    }
+
+    @Test
+    void telemetryWithoutResponseFailsClearlyAndDropsObserveRelation() throws Exception {
+        CoapClient silentClient = mock(CoapClient.class);
+        when(silentClient.post(anyString(), anyInt())).thenReturn(null);
+        ReflectionTestUtils.setField(checker, "coapClient", silentClient);
+        checker.rpcObserveRelation = mockObserveRelation;
+
+        assertThatThrownBy(() -> checker.sendTestPayload("{}"))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("No response from the CoAP transport");
+
+        verify(mockObserveRelation).reactiveCancel();
+        assertThat(checker.rpcObserveRelation).isNull();
     }
 
     private void enableRpc() {

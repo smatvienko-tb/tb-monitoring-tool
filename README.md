@@ -68,7 +68,11 @@ monitoring:
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `rpc.enabled` | bool | `false` | Opt in to the per-target RPC sub-check. |
-| `rpc.request_timeout_ms` | int | transport `request_timeout_ms` | Sent through to ThingsBoard as the RPC `timeout`. Must be `< monitoring.rest.request_timeout_ms`. |
+| `rpc.request_timeout_ms` | int | `4000` (`6000` for LwM2M) | Sent through to ThingsBoard as the RPC `timeout`; a target without it uses its transport's `request_timeout_ms`. Must be `< monitoring.rest.request_timeout_ms`. |
+
+CoAP also has a transport-level `monitoring.transports.coap.rpc_reobserve_each_check`
+(`COAP_RPC_REOBSERVE_EACH_CHECK`, default `false`): set it when the RPC fails on every
+other check because the server loses the observation after delivering one RPC.
 
 For LwM2M the default is `6000` ms because the Read goes through rule engine +
 Leshan registration; the other transports default to `4000`. The default
@@ -84,7 +88,7 @@ fail-fast at startup.
 | MQTT | Same Paho client subscribes `v1/devices/me/rpc/request/+` and publishes echoed `params` to `v1/devices/me/rpc/response/{id}` | `POST /api/rpc/twoway/{deviceId}` `{method:"monitoringCheck", params:{value:<uuid>}}` | echoed `value == uuid` |
 | HTTP | Daemon long-poll thread per target: `GET /api/v1/{token}/rpc?timeout=1000`; on 200, `POST /api/v1/{token}/rpc/{id}` with the params | same as MQTT | echoed `value == uuid` |
 | CoAP | Separate `CoapClient` opens an OBSERVE on `coap://host/api/v1/{token}/rpc`; on each notification, posts echoed params to `coap://host/api/v1/{token}/rpc/{id}` | same as MQTT | echoed `value == uuid` |
-| LwM2M | None — the existing `Lwm2mClient` already serves `/3/0/0` via the standard LwM2M Read | `POST /api/rpc/twoway/{deviceId}` `{method:"Read", params:{key:"/3/0/0"}}` | response is non-blank |
+| LwM2M | None — the existing `Lwm2mClient` already serves resource `16` via the standard LwM2M Read (not `/3/0/0`: ThingsBoard stores that read as telemetry) | `POST /api/rpc/twoway/{deviceId}` `{method:"Read", params:{id:"/3_1.1/0/16"}}` | response `value` is non-blank |
 
 ### Failure attribution
 
@@ -115,10 +119,11 @@ keys for the same target. No latencies dashboard schema change is needed.
 - **CoAP OBSERVE behind NAT**: the OBSERVE client uses the same Californium
   configuration as the telemetry client; if the telemetry check works but the
   RPC observe never delivers, check NAT/firewall on the CoAP UDP path.
-- **LwM2M Read on `/3/0/0` returns blank**: the monitoring `Lwm2mClient`
-  serves resource `0` from whatever was last sent via telemetry, so a blank
-  result usually means telemetry never reached the device this cycle. Confirm
-  the telemetry row is green first.
+- **LwM2M Read fails or returns blank**: the check reads resource `16`, which the
+  monitoring `Lwm2mClient` always serves. A failure with a ThingsBoard error in the
+  message means the Read was rejected (e.g. a wrong version in the resource id); a
+  blank result without one most likely means the LwM2M session is not registered.
+  Confirm the telemetry row is green first.
 
 ## Building
 
